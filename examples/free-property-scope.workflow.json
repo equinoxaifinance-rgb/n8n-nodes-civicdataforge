@@ -1,11 +1,45 @@
 {
-  "name": "CivicDataForge local prototype — free scope only",
+  "name": "CivicDataForge — US Building Permit Leads",
   "active": false,
   "nodes": [
-    {"id":"manual","name":"Run Manually","type":"n8n-nodes-base.manualTrigger","typeVersion":1,"position":[0,0],"parameters":{}},
-    {"id":"scope","name":"Check Public Scope","type":"n8n-nodes-civicdataforge.civicDataForge","typeVersion":1,"position":[240,0],"parameters":{"operation":"quote","address":"400 S Orange Ave","city":"Orlando","state":"FL"}}
+    {
+      "id": "manual",
+      "name": "Run Manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "parameters": {}
+    },
+    {
+      "id": "permits",
+      "name": "US Building Permit Leads",
+      "type": "n8n-nodes-civicdataforge.civicDataForge",
+      "typeVersion": 1,
+      "position": [240, 0],
+      "parameters": {
+        "resource": "publicRecords",
+        "operation": "buildingPermits",
+        "city": "chicago",
+        "minEstimatedCost": 50000,
+        "limit": 10
+      }
+    }
   ],
-  "connections":{"Run Manually":{"main":[[{"node":"Check Public Scope","type":"main","index":0}]]}},
-  "settings":{"executionOrder":"v1"},
-  "pinData":{}
+  "connections": {
+    "Run Manually": {
+      "main": [
+        [
+          {
+            "node": "US Building Permit Leads",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
 }

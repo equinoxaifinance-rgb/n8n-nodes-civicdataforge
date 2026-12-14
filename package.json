@@ -1,13 +1,13 @@
 {
   "name": "n8n-nodes-civicdataforge",
-  "version": "0.1.1",
-  "description": "Bounded CivicDataForge property scope and evidence REST operations",
+  "version": "0.2.0",
+  "description": "Run CivicDataForge live intelligence Actors for B2B leads, ad monitoring, e-commerce defects, and US public records",
   "license": "MIT",
   "author": {
     "name": "CivicDataForge",
     "email": "civicdataforgehq@gmail.com"
   },
-  "homepage": "https://civicdataforge.pages.dev/connect-agent",
+  "homepage": "https://apify.com/civicdataforge",
   "keywords": [
     "n8n-community-node-package"
   ],

@@ -1,29 +1,176 @@
-const {test}=require('node:test');const assert=require('node:assert/strict');
-const {plan,validateBatch,mapResponse,run,redact}=require('../dist/nodes/CivicDataForge/core.js');
-const input={operation:'quote',address:'400 S Orange Ave',city:'Orlando',state:'FL'};
-const quote=()=>({statusCode:200,body:{schema_version:'civicdataforge.agent-quote.v1',input_contract_version:'civicdataforge.evidence-input.v2',task:'us_property_decision',quote_state:'READY',charged:false,quote_id:'cdfq_'+'a'.repeat(24),issued_at:new Date(Date.now()-1000).toISOString(),expires_at:new Date(Date.now()+600000).toISOString(),purchase:{store_url:'https://apify.com/civicdataforge/civicdataforge-evidence-gateway'}}});
-const paid=()=>plan({...input,operation:'evidence',customerAuthorized:true,idempotencyKey:'logical-order-001'});
-const packet=(decision='EVIDENCE_FOUND')=>({statusCode:200,body:{schema_version:'civicdataforge.evidence-api-response.v1',task:'us_property_decision',request_id:'cdf_req_fixture',decision,complete_for_bounded_scope:true,receipt_hash:'b'.repeat(64),evidence_packet:{source_url:'https://example.org/official',rows:[]}}});
-test('free quote cannot select a paid destination',()=>{const p=plan(input);assert.equal(p.path,'/api/quote');assert.equal(p.idempotencyKey,undefined);assert.equal(p.body.retentionDays,0)});
-test('quote returns scoped handoff only',()=>{const v=mapResponse(plan(input),quote());assert.equal(v.state,'scope_ready_not_evidence');assert.equal(v.paymentAttempted,false);assert.equal(v.evidenceRetrieved,false);assert.equal(v.handoff.automaticPurchase,false)});
-for(const [name,change] of [['charge',b=>b.charged=true],['wrong task',b=>b.task='other'],['schema',b=>b.schema_version='other'],['expiry',b=>b.expires_at=new Date(0).toISOString()],['future clock',b=>b.issued_at=new Date(Date.now()+120000).toISOString()],['malicious purchase',b=>b.purchase.store_url='https://evil.example'],['quote ID',b=>b.quote_id='bad']])test('reject quote '+name,()=>{const r=quote();change(r.body);assert.throws(()=>mapResponse(plan(input),r))});
-test('malformed JSON rejected',()=>assert.throws(()=>mapResponse(plan(input),{statusCode:200,body:'oops'}),/RESPONSE_NOT_JSON/));
-test('usage needs no property scope',()=>assert.equal(plan({operation:'usage'}).path,'/api/v1/usage'));
-for(const operation of ['buy','mcp',''])test('unknown operation '+operation,()=>assert.throws(()=>plan({...input,operation}),/UNKNOWN_OPERATION/));
-for(const bad of [{address:'{{ $json.address }}'},{state:'Florida'},{city:''},{address:'32801'},{address:'400 S Orange\nAuthorization: bad'}])test('input bounds '+JSON.stringify(bad),()=>assert.throws(()=>plan({...input,...bad})));
-test('explicit customer authority required',()=>assert.throws(()=>plan({...input,operation:'evidence',idempotencyKey:'logical-001'}),/CUSTOMER_AUTHORIZATION_REQUIRED/));
-test('string authority is not boolean',()=>assert.throws(()=>plan({...input,operation:'evidence',customerAuthorized:'true',idempotencyKey:'logical-001'}),/CUSTOMER_AUTHORIZATION_REQUIRED/));
-for(const key of ['short','a'.repeat(129),'x\r\nHeader: evil','with spaces'])test('invalid stable key '+key.slice(0,15),()=>assert.throws(()=>plan({...input,operation:'evidence',customerAuthorized:true,idempotencyKey:key})));
-test('key and exact payload stable across retry planning',()=>assert.deepEqual(paid(),paid()));
-test('batch rejects reused key with changed scope',()=>assert.throws(()=>validateBatch([paid(),plan({...input,address:'500 S Orange Ave',operation:'evidence',customerAuthorized:true,idempotencyKey:'logical-order-001'})]),/DIFFERENT_INPUT/));
-test('identical replay batch accepted',()=>validateBatch([paid(),paid()]));
-for(const status of [401,403,409,422,429,502,503])test('HTTP '+status+' cannot become no-match or leak body',()=>assert.throws(()=>mapResponse(paid(),{statusCode:status,body:{error:'SECRET_VALUE'}}),e=>!e.message.includes('SECRET_VALUE')));
-for(const state of ['EVIDENCE_FOUND','NO_PUBLISHED_MATCH','REVIEW_REQUIRED','SOURCE_UNAVAILABLE','SCOPE_INCOMPLETE'])test('preserve evidence state '+state,()=>assert.equal(mapResponse(paid(),packet(state)).decision,state));
-test('bad evidence receipt rejected',()=>{const r=packet();r.body.receipt_hash='x';assert.throws(()=>mapResponse(paid(),r),/INVALID_EVIDENCE_CONTRACT/)});
-test('no transport retry/purchase fallthrough',async()=>{let calls=0;await assert.rejects(()=>run(paid(),async()=>{calls++;throw new Error('secret transport URL')}),/TRANSPORT_ERROR_OUTCOME_UNKNOWN/);assert.equal(calls,1)});
-test('free quote only one transport call',async()=>{let calls=0;await run(plan(input),async p=>{calls++;assert.equal(p.path,'/api/quote');return quote()});assert.equal(calls,1)});
-test('successful response credential redaction',async()=>{const r=packet();r.body.evidence_packet={apiKey:'private',note:'known-secret',headers:{Authorization:'Bearer token'}};const v=await run(paid(),async()=>r,'known-secret');const s=JSON.stringify(v);assert(!s.includes('known-secret'));assert(!s.includes('private'));assert(!s.includes('Bearer token'))});
-test('usage schema validated and key prefix omitted',()=>{const v=mapResponse(plan({operation:'usage'}),{statusCode:200,body:{schema_version:'civicdataforge.api-usage.v1',access_state:'ACTIVE',key_prefix:'secret-prefix'}});assert.equal(v.usage.key_prefix,undefined)});
-test('credential-bearing property names are removed',()=>assert.equal(JSON.stringify(redact({'known-secret':'x',nested:{'prefix-known-secret-tail':'x',okay:'v'}},'known-secret')),'{"nested":{"okay":"v"}}'));
-test('receipt and subject verification not implied',()=>{const v=mapResponse(paid(),packet());assert.deepEqual(v.verification,{envelopeValidated:true,receiptCryptographicallyVerified:false,subjectIndependentlyBound:false})});
-module.exports={input,quote,packet};
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const {
+	APIFY_BASE,
+	buildActorPlan,
+	clampInt,
+	normalizeDatasetItems,
+	parseList,
+	ValidationFailure,
+} = require('../dist/nodes/CivicDataForge/core.js');
+
+test('parseList splits commas and newlines and trims blanks', () => {
+	assert.deepEqual(parseList(' a, b\n c , , '), ['a', 'b', 'c']);
+	assert.deepEqual(parseList([' x ', '', 'y']), ['x', 'y']);
+	assert.deepEqual(parseList(null), []);
+});
+
+test('clampInt bounds values and handles invalid input', () => {
+	assert.equal(clampInt(500, 25, 1, 100), 100);
+	assert.equal(clampInt(-5, 25, 1, 100), 1);
+	assert.equal(clampInt('not-a-number', 25, 1, 100), 25);
+	assert.equal(clampInt(42.9, 25, 1, 100), 42);
+});
+
+test('normalizeDatasetItems handles arrays, objects, primitives, and null', () => {
+	assert.deepEqual(normalizeDatasetItems([{ a: 1 }, 'raw']), [{ a: 1 }, { value: 'raw' }]);
+	assert.deepEqual(normalizeDatasetItems({ ok: true }), [{ ok: true }]);
+	assert.deepEqual(normalizeDatasetItems(null), []);
+});
+
+test('buildActorPlan builds valid plans for all 12 CivicDataForge actors', () => {
+	const cases = [
+		[
+			'aiCitationQa',
+			{ urls: 'https://apify.com/, https://docs.apify.com/', expectedTerms: 'Apify' },
+			'civicdataforge~ai-citation-qa',
+			(b) => assert.deepEqual(b.urls, ['https://apify.com/', 'https://docs.apify.com/']),
+		],
+		[
+			'amazonReviewDefects',
+			{ asins: 'b09g9fphy6', marketplace: 'us', watchlist: 'fba-1' },
+			'civicdataforge~amazon-review-defect-alerts',
+			(b) => {
+				assert.deepEqual(b.asins, ['B09G9FPHY6']);
+				assert.equal(b.marketplace, 'US');
+				assert.equal(b.watchlist, 'fba-1');
+			},
+		],
+		[
+			'atsJobs',
+			{ boards: 'greenhouse:stripe, ashby:notion', keyword: 'engineer', onlyNewSinceLastRun: true },
+			'civicdataforge~job-feed-cleanup',
+			(b) => {
+				assert.deepEqual(b.boards, ['greenhouse:stripe', 'ashby:notion']);
+				assert.equal(b.onlyNewSinceLastRun, true);
+			},
+		],
+		[
+			'buildingPermits',
+			{ city: 'chicago', limit: 15, minEstimatedCost: 50000 },
+			'civicdataforge~permit-milestone-leads',
+			(b) => {
+				assert.equal(b.city, 'chicago');
+				assert.equal(b.limit, 15);
+				assert.equal(b.minEstimatedCost, 50000);
+				assert.equal(b.includeStreet, true);
+			},
+		],
+		[
+			'bulkEmailVerifier',
+			{ emails: 'support@apify.com, sales@apify.com' },
+			'civicdataforge~bulk-email-verifier-deliverability',
+			(b) => {
+				assert.deepEqual(b.emails, ['support@apify.com', 'sales@apify.com']);
+				assert.equal(b.deduplicate, true);
+			},
+		],
+		[
+			'googleAdsTransparency',
+			{ domains: 'hubspot.com', maxAdsPerTarget: 25, auditLandingPage: true },
+			'civicdataforge~google-ads-transparency-all-in',
+			(b) => {
+				assert.deepEqual(b.domains, ['hubspot.com']);
+				assert.equal(b.maxAdsPerTarget, 25);
+				assert.equal(b.auditLandingPage, true);
+			},
+		],
+		[
+			'linkedinAds',
+			{ keyword: 'hubspot', maxAds: 12, enrichLandingPage: true, watchlist: 'li-1' },
+			'civicdataforge~linkedin-ad-change-watch',
+			(b) => {
+				assert.equal(b.keyword, 'hubspot');
+				assert.equal(b.maxAds, 12);
+				assert.equal(b.enrichLandingPage, true);
+			},
+		],
+		[
+			'mobileReleaseBugs',
+			{ appId: '324684580', platform: 'ios', maxReviews: 40 },
+			'civicdataforge~mobile-release-incident-feed',
+			(b) => {
+				assert.equal(b.appId, '324684580');
+				assert.equal(b.platform, 'ios');
+				assert.equal(b.maxReviews, 40);
+			},
+		],
+		[
+			'redditBuyingIntent',
+			{ subreddits: 'r/SaaS, smallbusiness', queries: 'recommend', minIntentScore: 40, onlyNewPosts: true },
+			'civicdataforge~reddit-buying-intent-fast-scraper',
+			(b) => {
+				assert.deepEqual(b.subreddits, ['SaaS', 'smallbusiness']);
+				assert.deepEqual(b.queries, ['recommend']);
+				assert.equal(b.minIntentScore, 40);
+				assert.equal(b.onlyNewPosts, true);
+			},
+		],
+		[
+			'retailPriceWatch',
+			{ productUrls: 'https://www.scrapingcourse.com/ecommerce/product/abominable-hoodie/' },
+			'civicdataforge~retail-price-stock-watch',
+			(b) => assert.equal(b.productUrls.length, 1),
+		],
+		[
+			'rfpAlerts',
+			{ keyword: 'cybersecurity', maxResults: 10 },
+			'civicdataforge~rfp-amendment-alerts',
+			(b) => {
+				assert.equal(b.keyword, 'cybersecurity');
+				assert.equal(b.maxResults, 10);
+			},
+		],
+		[
+			'shortformTranscripts',
+			{ videoUrls: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' },
+			'civicdataforge~shortform-video-transcript-extractor',
+			(b) => {
+				assert.deepEqual(b.videoUrls, ['https://www.youtube.com/watch?v=jNQXAC9IVRw']);
+				assert.equal(b.extractHookAndCta, true);
+			},
+		],
+	];
+
+	for (const [op, params, expectedSlug, checkBody] of cases) {
+		const plan = buildActorPlan(op, params);
+		assert.equal(plan.operation, op);
+		assert.equal(plan.actorSlug, expectedSlug);
+		assert.ok(plan.url.startsWith(`${APIFY_BASE}/${expectedSlug}/run-sync-get-dataset-items?timeout=`));
+		checkBody(plan.body);
+	}
+});
+
+test('buildActorPlan rejects missing or invalid required inputs with ValidationFailure', () => {
+	const badCases = [
+		['aiCitationQa', {}, 'MISSING_URLS'],
+		['amazonReviewDefects', { asins: 'BAD' }, 'INVALID_ASIN'],
+		['atsJobs', { boards: '' }, 'MISSING_BOARDS'],
+		['bulkEmailVerifier', { emails: '' }, 'MISSING_EMAILS'],
+		['googleAdsTransparency', { domains: '' }, 'MISSING_DOMAINS'],
+		['linkedinAds', {}, 'MISSING_LINKEDIN_QUERY'],
+		['mobileReleaseBugs', { appId: '' }, 'MISSING_APP_ID'],
+		['redditBuyingIntent', {}, 'MISSING_REDDIT_TARGET'],
+		['retailPriceWatch', { productUrls: '' }, 'MISSING_PRODUCT_URLS'],
+		['rfpAlerts', { keyword: '' }, 'MISSING_RFP_KEYWORD'],
+		['shortformTranscripts', { videoUrls: '' }, 'MISSING_VIDEO_URLS'],
+		['unknownOp', {}, 'UNKNOWN_OPERATION'],
+	];
+
+	for (const [op, params, expectedCode] of badCases) {
+		assert.throws(
+			() => buildActorPlan(op, params),
+			(err) => err instanceof ValidationFailure && err.code === expectedCode,
+		);
+	}
+});
